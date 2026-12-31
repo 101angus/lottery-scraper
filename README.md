@@ -55,23 +55,36 @@ python main.py --task lottery
 
 ---
 
-## GitHub Actions 自動排程設定
+## GCP Cloud Run Jobs 台灣機房自動排程（目前正式運作中）
 
-1. 將本資料夾推送到你的 GitHub Repository。
-2. 到 GitHub Repo → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**：
-   - Name：`GCP_SA_KEY`
-   - Value：貼上 Google Service Account 金鑰 JSON 完整內容。
-3. 確認上面三份 Google Sheet 都已共用給服務帳戶的 `client_email`（**編輯者**權限）。
-4. 預設排程為**每天台灣時間 09:00** 自動執行全部三個爬蟲；也可到 **Actions** → **台灣彩券整合爬蟲自動排程** → **Run workflow** 手動選擇執行 `all` / `lottery` / `scratch` / `stores`。
+因 `api.taiwanlottery.com` 會封鎖 GitHub Actions 美國機房 IP（HTTP 403），本專案已部署至 **GCP 台灣彰化機房（`asia-east1`）**：
+- **GCP 專案**：`taiwanlotteryuploader`
+- **Cloud Run Job**：`taiwan-lottery-scraper`（掛載服務帳戶 `colab-scheduler@taiwanlotteryuploader.iam.gserviceaccount.com`，透過 ADC 免金鑰檔驗證）
+- **Cloud Scheduler 排程**：`taiwan-lottery-daily-0900`（每天台灣時間 **09:00**，`0 9 * * *` `Asia/Taipei`）
+- **費用防護**：`cloud-run-source-deploy` 已設定自動清理規則（僅保留最新 1 份映像檔，壓在 0.5 GB 免費額度內）；建議在 GCP Console → 計費 →「預算與快訊」新增每月 \$1 美元警示通知。
+
+### 日後修改程式碼後重新部署到 GCP
+```powershell
+cd "g:\我的雲端硬碟\lottery_scraper"
+gcloud.cmd run jobs deploy taiwan-lottery-scraper `
+  --project=taiwanlotteryuploader `
+  --region=asia-east1 `
+  --source=. `
+  --service-account=colab-scheduler@taiwanlotteryuploader.iam.gserviceaccount.com `
+  --cpu=1 --memory=512Mi --max-retries=1 --task-timeout=300s
+
+# 手動立即測試執行一次
+gcloud.cmd run jobs execute taiwan-lottery-scraper --project=taiwanlotteryuploader --region=asia-east1 --wait
+```
 
 ---
 
 ## 日後維護與快速排查備忘
 
-1. **排程突然完全沒跑**：
-   - GitHub 規定若 Repo 連續 **60 天無 commit** 會自動停用 `cron` 排程。請至 GitHub → Actions 頁面點擊 **Enable workflow** 重新啟用。
+1. **查看雲端排程執行紀錄**：
+   - 前往 GCP Console → Cloud Run → 工作（Jobs）→ `taiwan-lottery-scraper` → 執行作業，即可查看每日 09:00 執行狀態與完整 log。
 2. **某個模組失敗但其他正常**：
-   - `main.py` 已做模組隔離，單一模組出錯不會影響其餘模組寫入；可查看 Actions log 最後的「📊 執行結果摘要」定位是哪一個模組失敗，並先在本機執行 `python main.py --task <模組名> --dry-run` 複現。
+   - `main.py` 已做模組隔離，單一模組出錯不會影響其餘模組寫入；可先在本機執行 `python main.py --task <模組名> --dry-run` 複現排查。
 3. **API 改版（404 / 欄位名稱變更）**：
    - 每個模組檔案頂端皆附有【維護備註】，寫明對應的官網頁面與 F12 Network 檢查位置：
      - 開獎號碼：`https://www.taiwanlottery.com/lotto/lotto_lastest_result`

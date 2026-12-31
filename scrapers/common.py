@@ -37,6 +37,7 @@ import requests
 import urllib3
 import pandas as pd
 import gspread
+import google.auth
 from google.oauth2 import service_account
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -164,13 +165,23 @@ def _find_local_key_path():
     return candidate if os.path.exists(candidate) else None
 
 
+def _is_gcp_runtime():
+    """偵測是否執行於 GCP Cloud Run / Cloud Run Jobs 環境。"""
+    return bool(os.environ.get("CLOUD_RUN_JOB") or os.environ.get("K_SERVICE"))
+
+
 def has_credentials():
-    """檢查是否具備 GCP_SA_KEY 環境變數或專案根目錄 key.json。"""
-    return bool(os.environ.get("GCP_SA_KEY") or _find_local_key_path())
+    """檢查是否具備 GCP_SA_KEY 環境變數、專案根目錄 key.json 或 Cloud Run ADC 身分。"""
+    return bool(os.environ.get("GCP_SA_KEY") or _find_local_key_path() or _is_gcp_runtime())
 
 
 def get_credentials():
-    """讀取 Google Service Account 憑證（優先環境變數 GCP_SA_KEY，次讀本機 key.json）。"""
+    """
+    讀取 Google 憑證，優先順序：
+    1. 環境變數 GCP_SA_KEY (GitHub Actions / 手動注入)
+    2. 專案根目錄 key.json (本機執行)
+    3. GCP Cloud Run 內建服務帳戶 ADC (google.auth.default，免金鑰檔)
+    """
     scopes = [
         "https://www.googleapis.com/auth/spreadsheets",
         "https://www.googleapis.com/auth/drive",
@@ -185,7 +196,11 @@ def get_credentials():
     if local_key:
         return service_account.Credentials.from_service_account_file(local_key, scopes=scopes)
 
-    raise ValueError("⚠️ 找不到環境變數 GCP_SA_KEY 或本機 key.json，請檢查設定")
+    if _is_gcp_runtime():
+        creds, _ = google.auth.default(scopes=scopes)
+        return creds
+
+    raise ValueError("⚠️ 找不到環境變數 GCP_SA_KEY、本機 key.json 或 Cloud Run 服務帳戶身分，請檢查設定")
 
 
 def get_gspread_client():

@@ -1,0 +1,8 @@
+.git/
+.github/
+__pycache__/
+*.pyc
+key.json
+原始備份/
+README.md
+.gitignore
