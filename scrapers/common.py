@@ -75,6 +75,18 @@ def get_report_time():
     return get_tw_now().strftime("%Y/%m/%d %H:%M")
 
 
+def log_checkpoint(module, node_code, message, detail=None):
+    """
+    輸出標準化「關鍵讀取節點」日誌，方便在 GCP Cloud Logging 透過 `[NODE]` 快速搜尋定位：
+      格式: [NODE][模組][節點代號] 訊息 | 詳細數據
+    """
+    ts = get_tw_now().strftime("%H:%M:%S")
+    line = f"[{ts}][NODE][{module}][{node_code}] {message}"
+    if detail is not None:
+        line += f" | {detail}"
+    print(line, flush=True)
+
+
 # ==============================================================================
 # 🌐 HTTP 請求工具 (共用 Session + 重試 + SSL 相容)
 # ==============================================================================

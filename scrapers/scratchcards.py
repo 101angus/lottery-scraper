@@ -11,28 +11,22 @@
       獎金欄位：各面額獎項（由大到小自動排序）
       連結欄位：獎金結構連結
 
-【資料來源 API】（已由舊版 Playwright 瀏覽器爬取升級為直接呼叫官網官方 API）
-  1. 刮刮樂清單 API：
-     https://api.taiwanlottery.com/TLCAPIWeB/Instant/Result
+【關鍵讀取節點（Cloud Logging 搜尋 `[NODE][SCRATCH]` 即可追蹤）】
+  - S1_LIST_API    : 抓取 /Instant/Result 全部刮刮樂清單（最新銷售率、未兌領張數、新發行遊戲）
+  - S2_SHEET_CACHE : 讀取既有試算表快取已解析過的歷史獎金結構（已發行遊戲獎金結構固定不變）
+  - S3_NEWS_API    : 僅針對「新上市或缺少獎金結構」的公告呼叫 /News/Detail（平時可省去 ~71 次請求）
+  - S4_SHEET_WRITE : 比對內容有異動才寫入 Google Sheet；完全相同則略過
+
+【資料來源 API】
+  1. 刮刮樂清單：https://api.taiwanlottery.com/TLCAPIWeB/Instant/Result
      參數：ScratchName=&Start_ListingDate=&End_ListingDate=&PageNum=1&PageSize=200&Type=1
-     回傳：content.totalSize, content.resultList[]
-       - gameVol (期別編號)、scratchName (名稱)、money (售價)、firstPrize (最高獎金)
-       - listingDate / downDate / exchangeLastDate (西元 ISO 日期，轉換為民國 YYY/MM/DD)
-       - issuedCount (發行張數)、sales_percent (銷售率)、total_prize (頭獎張數)、remain_prize (未兌領張數)
-       - newsId (對應新聞公告 ID，用以組合獎金結構連結與抓取獎金明細 HTML)
-  2. 新聞公告 / 獎金結構 HTML API：
-     https://api.taiwanlottery.com/TLCAPIWeB/News/Detail/{newsId}
-     回傳：content.content (含多款同日發行刮刮樂的獎金表與 summy 統計表)
-     ※ 本模組以 newsId 快取結果，避免同篇公告重複抓取（約 70 篇即可涵蓋 170+ 款刮刮樂）。
+  2. 新聞公告 HTML：https://api.taiwanlottery.com/TLCAPIWeB/News/Detail/{newsId}
 
 【維護備註 — 若日後失效怎麼查？】
-  1. 單獨本地測試：執行 `python main.py --task scratch --dry-run`
-  2. 若清單 API 回傳異常：
-     前往 https://www.taiwanlottery.com/instant/sale 打開 F12 → Network，
-     檢查 `/Instant/Result` 的 Query 參數（特別是 `Type=1`）與回傳欄位名稱。
-  3. 若某款新刮刮樂的獎金明細抓不到（空白）：
-     打開該款的「獎金結構連結」，檢視公告 HTML 是否改了錨點格式（原為 `<a id="期數">`
-     或包含「期數」與期別數字的 `<h1>`~`<h4>` 標題），調整 `parse_prize_html()` 即可。
+  1. 在 GCP Cloud Logging 搜尋 `[NODE][SCRATCH]`，看停在哪個節點 (S1~S4)：
+     - 停在 S1：到 https://www.taiwanlottery.com/instant/sale 開 F12 Network 查 `/Instant/Result`
+     - 停在 S3：打開該款刮刮樂的「獎金結構連結」，檢查公告 HTML 錨點或表格結構，調整 `parse_prize_html()`
+  2. 本地單獨測試：`python main.py --task scratch --dry-run`
 ================================================================================
 """
 
@@ -47,13 +41,16 @@ from scrapers.common import (
     get_gspread_client,
     get_or_create_worksheet,
     has_credentials,
+    log_checkpoint,
     open_or_create_spreadsheet,
+    read_worksheet_as_df,
     update_worksheet_safe,
 )
 
 # ==============================================================================
 # ⚙️ 設定區
 # ==============================================================================
+MODULE_TAG = "SCRATCH"
 SPREADSHEET_NAME = "刮刮樂銷售資訊_自動抓取"
 SHEET_TAB_NAME = "刮刮樂銷售資訊"
 
@@ -101,10 +98,7 @@ def format_currency(amount):
 
 
 def money_sorter(money_str):
-    """
-    獎金欄位排序鍵值：僅擷取第一段金額數字，避免複合獎項如
-    'NT$50,000+12個必勝客大比薩' 被誤算成 5000012。
-    """
+    """僅擷取第一段金額數字排序，避免複合獎項如 'NT$50,000+12個必勝客大比薩' 被誤算成 5000012。"""
     m = re.search(r"[\d,]+", str(money_str))
     if not m:
         return -1
@@ -115,11 +109,7 @@ def money_sorter(money_str):
 
 
 def parse_prize_html(raw_html, target_game_id):
-    """
-    從台灣彩券新聞公告 HTML 中定位 target_game_id，擷取該款刮刮樂的
-    所有獎金結構（含 2 欄 / 4 欄 / ul-li 表格）與 summy 統計資訊。
-    回傳: dict[欄位名 -> 數值字串]
-    """
+    """從新聞公告 HTML 定位 target_game_id，解析該款刮刮樂的獎金結構與統計資訊。"""
     if not raw_html:
         return {}
 
@@ -129,10 +119,7 @@ def parse_prize_html(raw_html, target_game_id):
 
     gid_str = str(target_game_id).strip()
 
-    # 1. 定位起點：優先尋找 <a id="期數"> 或 <a name="期數">
     anchor = soup.find("a", attrs={"id": gid_str}) or soup.find("a", attrs={"name": gid_str})
-
-    # 備案：新版公告若無錨點，尋找包含「期數」與目標期別的標題標籤
     if not anchor:
         for tag in soup.find_all(["h1", "h2", "h3", "h4", "div", "p", "span"]):
             txt = tag.get_text(strip=True)
@@ -151,7 +138,6 @@ def parse_prize_html(raw_html, target_game_id):
             if curr.name == "table":
                 target_tables.append(curr)
 
-            # 停止條件：遇到下一款遊戲的錨點或期數標題
             stop_parsing = False
             if curr.name == "a" and (curr.get("id") or curr.get("name")):
                 aid = str(curr.get("id") or curr.get("name")).strip()
@@ -167,7 +153,6 @@ def parse_prize_html(raw_html, target_game_id):
             if stop_parsing:
                 break
     else:
-        # 單一遊戲公告備案：抓取全部表格
         target_tables = soup.find_all("table")
 
     if not target_tables:
@@ -180,7 +165,6 @@ def parse_prize_html(raw_html, target_game_id):
         txt = cell.get_text("|", strip=True)
         return [t.strip() for t in txt.split("|") if t.strip()]
 
-    # 2. 解析表格
     for table in target_tables:
         is_summary_table = "summy" in str(table.get("class", []))
         for row in table.find_all("tr"):
@@ -221,7 +205,7 @@ def parse_prize_html(raw_html, target_game_id):
 
 
 # ==============================================================================
-# 🚀 資料抓取主邏輯
+# 🚀 資料抓取主邏輯（支援沿用試算表既有獎金快取省算力）
 # ==============================================================================
 def fetch_all_scratchcards_list(session):
     """分頁抓取台灣彩券 /Instant/Result 全部刮刮樂清單。"""
@@ -259,17 +243,40 @@ def fetch_all_scratchcards_list(session):
             break
         page_num += 1
 
-    # 依照官網預設排序：發行日新到舊，同日則期別大到小
     all_items.sort(
         key=lambda x: (str(x.get("listingDate") or ""), int(x.get("gameVol") or 0)),
         reverse=True,
     )
+    log_checkpoint(MODULE_TAG, "S1_LIST_API", "刮刮樂清單 API 讀取完成", f"共 {len(all_items)} 款")
     return all_items
 
 
+def extract_cached_prizes(existing_df):
+    """從既有的 Google Sheet DataFrame 中提取各期別已解析好的獎金與統計欄位快取。"""
+    cache = {}
+    if existing_df is None or existing_df.empty or "編號" not in existing_df.columns:
+        return cache
+
+    skip_cols = set(FIXED_COLS) | set(LINK_COL)
+    dyn_cols = [c for c in existing_df.columns if c not in skip_cols]
+
+    for row in existing_df.to_dict(orient="records"):
+        gid = str(row.get("編號") or "").strip()
+        if not gid:
+            continue
+        prizes = {c: str(row[c]).strip() for c in dyn_cols if str(row.get(c, "")).strip() != ""}
+        # 至少要有 3 個獎金／統計欄位才視為有效快取
+        if len(prizes) >= 3:
+            cache[gid] = prizes
+    return cache
+
+
 def fetch_news_html_map(session, news_ids):
-    """並行抓取去重後的全部公告 HTML（快取以 newsId 為鍵）。"""
+    """並行抓取去重後的公告 HTML。"""
     unique_ids = sorted({nid for nid in news_ids if nid})
+    if not unique_ids:
+        return {}
+
     html_map = {}
 
     def _fetch_one(nid):
@@ -292,22 +299,27 @@ def fetch_news_html_map(session, news_ids):
     return html_map
 
 
-def scrape_all_scratchcards():
-    """抓取所有刮刮樂銷售資訊並合併獎金結構，回傳 DataFrame。"""
-    session = create_http_session()
-    print("🌐 連線台灣彩券官方 API 取得刮刮樂清單...")
-    items = fetch_all_scratchcards_list(session)
-    print(f"   - 共取得 {len(items)} 款刮刮樂")
+def scrape_all_scratchcards(prize_cache=None):
+    """抓取所有刮刮樂銷售資訊，優先沿用 prize_cache，只針對新遊戲呼叫 News/Detail API。"""
+    if prize_cache is None:
+        prize_cache = {}
 
+    session = create_http_session()
+    items = fetch_all_scratchcards_list(session)
     if not items:
         return pd.DataFrame()
 
-    unique_news = {it.get("newsId") for it in items if it.get("newsId")}
-    print(f"📰 並行抓取 {len(unique_news)} 篇獎金結構公告...")
-    news_html_map = fetch_news_html_map(session, unique_news)
+    # 只針對不在快取中的新上市（或先前缺少獎金的）遊戲抓公告 HTML
+    missing_news_ids = {
+        str(it.get("newsId") or "").strip()
+        for it in items
+        if str(it.get("gameVol") or "").strip() not in prize_cache and it.get("newsId")
+    }
+    news_html_map = fetch_news_html_map(session, missing_news_ids)
 
     rows = []
-    parsed_prize_ok = 0
+    cache_hits = 0
+    freshly_parsed = 0
 
     for it in items:
         game_vol = str(it.get("gameVol") or "").strip()
@@ -332,18 +344,26 @@ def scrape_all_scratchcards():
             "獎金結構連結": link,
         }
 
-        prize_dict = parse_prize_html(news_html_map.get(news_id, ""), game_vol)
-        if prize_dict:
-            parsed_prize_ok += 1
-            row.update(prize_dict)
+        if game_vol in prize_cache:
+            row.update(prize_cache[game_vol])
+            cache_hits += 1
+        else:
+            prize_dict = parse_prize_html(news_html_map.get(news_id, ""), game_vol)
+            if prize_dict:
+                row.update(prize_dict)
+                freshly_parsed += 1
 
-        # 若公告中缺少發行張數，以 API 的 issuedCount 補齊
         if "發行張數" not in row and it.get("issuedCount") is not None:
             row["發行張數"] = str(it.get("issuedCount"))
 
         rows.append(row)
 
-    print(f"   - 獎金結構解析完成：{parsed_prize_ok}/{len(items)} 款")
+    log_checkpoint(
+        MODULE_TAG,
+        "S3_NEWS_API",
+        "獎金結構合併完成",
+        f"沿用快取={cache_hits} 款, 新抓公告={len(missing_news_ids)} 篇 (解析 {freshly_parsed} 款)",
+    )
     return pd.DataFrame(rows)
 
 
@@ -373,45 +393,62 @@ def build_sorted_dataframe(df):
 # ==============================================================================
 # 💾 寫入 Google Sheets & 模組執行入口
 # ==============================================================================
-def save_to_google_sheet(df):
-    if df.empty:
-        raise RuntimeError("刮刮樂抓取結果為空，中止寫入以避免清空試算表")
-
-    df_final, money_cols = build_sorted_dataframe(df)
-
-    print("💾 正在寫入 Google Sheet...")
-    gc = get_gspread_client()
-    sh = open_or_create_spreadsheet(gc, SPREADSHEET_NAME)
-    ws = get_or_create_worksheet(sh, SHEET_TAB_NAME, rows=max(len(df_final) + 50, 200), cols=len(df_final.columns))
-
-    values = [df_final.columns.values.tolist()] + df_final.values.tolist()
-    update_worksheet_safe(ws, values)
-
-    print(f"🎉 成功寫入 {len(df_final)} 筆刮刮樂資料（含 {len(money_cols)} 個獎金欄位）！")
-    print(f"📎 試算表連結: {sh.url}")
-
-
 def run(dry_run=False):
     print("\n" + "=" * 60)
     print("🎫 [任務 2/3] 台灣彩券刮刮樂銷售資訊與獎金結構")
     print("=" * 60)
 
-    df_result = scrape_all_scratchcards()
-    if df_result.empty:
-        raise RuntimeError("刮刮樂清單 API 未回傳任何資料")
-
-    df_final, money_cols = build_sorted_dataframe(df_result)
-
     if dry_run or not has_credentials():
-        reason = "指定 --dry-run" if dry_run else "未偵測到 GCP_SA_KEY 或 key.json"
-        print(f"\n🧪 [測試模式] {reason}，不寫入 Google Sheets")
-        print(f"   ✅ 共 {len(df_final)} 款刮刮樂 | {len(df_final.columns)} 欄 (含 {len(money_cols)} 個獎金欄位)")
+        reason = "指定 --dry-run" if dry_run else "未偵測到憑證"
+        print(f"🧪 [測試模式] {reason}，全量測試不寫入 Google Sheets")
+        df_result = scrape_all_scratchcards(prize_cache={})
+        if df_result.empty:
+            raise RuntimeError("刮刮樂清單 API 未回傳任何資料")
+        df_final, money_cols = build_sorted_dataframe(df_result)
         sample = df_final.iloc[0]
         print(
-            f"   📌 最新一款：{sample['編號']} {sample['名稱']} | 售價 {sample['售價']} | "
-            f"最高獎金 {sample['最高獎金']} | 發行日 {sample['發行日']} | 中獎率 {sample.get('本期整體中獎率', '-')}"
+            f"   ✅ 共 {len(df_final)} 款刮刮樂 | {len(df_final.columns)} 欄 (含 {len(money_cols)} 個獎金欄位) | "
+            f"最新：{sample['編號']} {sample['名稱']} ({sample['發行日']})"
         )
         return
 
-    save_to_google_sheet(df_result)
+    gc = get_gspread_client()
+    sh = open_or_create_spreadsheet(gc, SPREADSHEET_NAME)
+    ws = get_or_create_worksheet(sh, SHEET_TAB_NAME, rows=250, cols=70)
+
+    existing_df, prev_row_count = read_worksheet_as_df(ws)
+    prize_cache = extract_cached_prizes(existing_df)
+    log_checkpoint(
+        MODULE_TAG,
+        "S2_SHEET_CACHE",
+        "試算表既有獎金快取讀取完成",
+        f"既有列數={len(existing_df)}, 有效獎金快取={len(prize_cache)} 款",
+    )
+
+    df_result = scrape_all_scratchcards(prize_cache=prize_cache)
+    if df_result.empty:
+        raise RuntimeError("刮刮樂清單 API 未回傳任何資料，中止寫入以避免清空試算表")
+
+    df_final, money_cols = build_sorted_dataframe(df_result)
+
+    # 比對是否與試算表既有內容完全一致（欄位 + 數值），無異動時直接略過寫入
+    if not existing_df.empty and list(existing_df.columns) == list(df_final.columns):
+        old_aligned = existing_df.fillna("").astype(str).reset_index(drop=True)
+        new_aligned = df_final.fillna("").astype(str).reset_index(drop=True)
+        if old_aligned.equals(new_aligned):
+            log_checkpoint(MODULE_TAG, "S4_SHEET_WRITE", "資料與試算表完全一致 → 略過寫入", f"共 {len(df_final)} 款")
+            print(f"📎 試算表連結: {sh.url}")
+            print("✅ [刮刮樂銷售資訊] 任務完成！")
+            return
+
+    values = [df_final.columns.values.tolist()] + df_final.values.tolist()
+    update_worksheet_safe(ws, values, prev_row_count=prev_row_count)
+
+    log_checkpoint(
+        MODULE_TAG,
+        "S4_SHEET_WRITE",
+        "試算表更新完成",
+        f"寫入 {len(df_final)} 款 (含 {len(money_cols)} 個獎金欄位)",
+    )
+    print(f"📎 試算表連結: {sh.url}")
     print("✅ [刮刮樂銷售資訊] 任務完成！")

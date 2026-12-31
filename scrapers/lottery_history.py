@@ -11,6 +11,12 @@
     會讀取第 1 列資料 (row[0]) 顯示最新開獎號碼，並讀取第 12 欄 (index 11)
     的「頭獎上看」顯示於上方 Navbar，**請勿隨意更動欄位順序或分頁名稱**。
 
+【關鍵讀取節點（Cloud Logging 搜尋 `[NODE][LOTTERY]` 即可追蹤）】
+  - L1_ESTIMATES   : 抓取官網頭獎上看 (uptoPrize / Jackpot)
+  - L2_SHEET_READ  : 單次批次讀取 5 個分頁最新期別與既有頭獎上看 (values_batch_get)
+  - L3_API_FETCH   : 增量抓取 5 種遊戲新開獎期別（達既有期別即提前停止）
+  - L4_SHEET_WRITE : 僅針對「有新期別或頭獎異動」的分頁執行寫入，其餘直接略過省算力
+
 【資料來源 API】
   - 歷史開獎：https://api.taiwanlottery.com/TLCAPIWeB/Lottery/{endpoint}?month=YYYY-MM&pageNum=1&pageSize=60
       * 威力彩 : SuperLotto638Result  (content.superLotto638Res)
@@ -24,11 +30,12 @@
       * content.jackpotList -> jackpot 為整數元
 
 【維護備註 — 若日後失效怎麼查？】
-  1. 單獨本地測試：執行 `python main.py --task lottery --dry-run`
-  2. 若 API 回傳 404 或欄位變動：
-     打開瀏覽器 F12 → Network → 前往 https://www.taiwanlottery.com/lotto/lotto_lastest_result
-     檢查 `TLCAPIWeB/Lottery/` 請求的新端點名稱與回傳 JSON key，更新下方 GAME_CONFIG 即可。
-  3. 若頭獎上看沒更新：檢查 `uptoPrize` 與 `Jackpot` 的 `gameCode` (5118/5134) 或欄位名稱。
+  1. 在 GCP Cloud Logging 搜尋 `[NODE][LOTTERY]`，看停在哪個節點 (L1~L4)：
+     - 停在 L1：檢查 `uptoPrize` / `Jackpot` 的 `gameCode` (5118/5134)
+     - 停在 L2：檢查服務帳戶對 Google Sheet 權限或分頁名稱是否被改動
+     - 停在 L3：到 https://www.taiwanlottery.com/lotto/lotto_lastest_result 開 F12 Network 查端點
+     - 停在 L4：檢查 Google Sheet 寫入配額或欄位格式
+  2. 本地單獨測試：`python main.py --task lottery --dry-run`
 ================================================================================
 """
 
@@ -44,6 +51,7 @@ from scrapers.common import (
     get_or_create_worksheet,
     get_tw_now,
     has_credentials,
+    log_checkpoint,
     open_or_create_spreadsheet,
     read_worksheet_as_df,
     update_worksheet_safe,
@@ -52,6 +60,7 @@ from scrapers.common import (
 # ==============================================================================
 # ⚙️ 設定區
 # ==============================================================================
+MODULE_TAG = "LOTTERY"
 SPREADSHEET_NAME = "台灣彩券歷史數據_爬蟲結果"
 API_BASE = "https://api.taiwanlottery.com/TLCAPIWeB/Lottery"
 
@@ -126,7 +135,6 @@ def parse_game_data(item, game_type):
         special_num_val = ""
 
         if game_type == "lotto":
-            # drawNumberSize 為由小到大排序：前 6 碼為主號，最後 1 碼為特別號/第二區
             raw_nums = item.get("drawNumberSize") or []
             if len(raw_nums) >= 2:
                 main_nums_list = raw_nums[:-1]
@@ -138,7 +146,6 @@ def parse_game_data(item, game_type):
                 main_nums_list = raw_nums
 
         elif game_type == "digit":
-            # 3星彩/4星彩以開出順序為準 (drawNumberAppear)
             raw_nums = item.get("drawNumberAppear") or item.get("drawNums") or []
             if raw_nums:
                 main_nums_list = raw_nums
@@ -162,15 +169,14 @@ def parse_game_data(item, game_type):
 def _fetch_game_incremental(session, game_name, config, latest_period, months):
     """
     由最新月份往回抓取單一遊戲。
-    若 latest_period > 0，當連續兩個月（含 1 個月緩衝）都無新期別時提前停止。
-    回傳: (game_name, new_items, success_count, failed_count)
+    若 latest_period > 0，當該月所有期別都 <= latest_period（且確認非空）時即提前停止，
+    將單遊戲月度請求壓縮到 1~2 次，大幅節省算力與 API 流量。
     """
     new_items = []
-    reached_existing = False
     success_count = 0
     failed_count = 0
 
-    for month in months:
+    for idx, month in enumerate(months):
         url = f"{API_BASE}/{config['endpoint']}"
         params = {"month": month, "pageNum": 1, "pageSize": 60}
         data = fetch_json_with_retry(session, url, params=params)
@@ -181,20 +187,22 @@ def _fetch_game_incremental(session, game_name, config, latest_period, months):
         success_count += 1
         content = (data.get("content") or {}).get(config["key"]) or []
         if not content:
+            # 月初尚未開獎時當月可能為空，繼續檢查上個月
             continue
 
         month_max_period = 0
+        month_min_period = 0
         for item in content:
             parsed_row, pid = parse_game_data(item, config["type"])
-            if pid > month_max_period:
-                month_max_period = pid
+            if pid > 0:
+                month_max_period = max(month_max_period, pid)
+                month_min_period = pid if month_min_period == 0 else min(month_min_period, pid)
             if parsed_row and pid > latest_period:
                 new_items.append(parsed_row)
 
-        if latest_period > 0 and month_max_period > 0 and month_max_period <= latest_period:
-            if reached_existing:
-                break
-            reached_existing = True
+        # 只要該月已涵蓋到 <= latest_period 的期別（代表所有新期別都已抓完），即可立即停止
+        if latest_period > 0 and month_min_period > 0 and month_min_period <= latest_period:
+            break
 
     return game_name, new_items, success_count, failed_count
 
@@ -206,6 +214,7 @@ def fetch_all_games(existing_db, num_months=MONTHS_TO_FETCH):
     final_results = {}
     total_success = 0
     total_failed = 0
+    total_new_rows = 0
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         futures = [
@@ -230,6 +239,14 @@ def fetch_all_games(existing_db, num_months=MONTHS_TO_FETCH):
                 df = df.sort_values("_period_num", ascending=False).drop_duplicates(subset=["期別"], keep="first")
                 df = df.drop(columns=["_period_num"]).reset_index(drop=True)
                 final_results[game_name] = df
+                total_new_rows += len(df)
+
+    log_checkpoint(
+        MODULE_TAG,
+        "L3_API_FETCH",
+        "增量開獎 API 抓取完成",
+        f"API成功={total_success}, 失敗={total_failed}, 新開獎筆數={total_new_rows}",
+    )
 
     if total_success == 0 and total_failed > 0:
         raise RuntimeError(
@@ -241,7 +258,6 @@ def fetch_all_games(existing_db, num_months=MONTHS_TO_FETCH):
 
 def fetch_homepage_estimates():
     """抓取官網「頭獎上看」行銷預估值，缺失時以「實際累積 Jackpot」備援。"""
-    print("🕸️ 正在抓取官網【頭獎上看】行銷數字...")
     estimates = {}
     session = create_http_session()
 
@@ -259,14 +275,11 @@ def fetch_homepage_estimates():
 
             if code == "5134" and val_str != "0":
                 estimates["威力彩"] = val_str
-                print(f"   -> [API-上看] 威力彩: {prize_str} 億 ({val_str})")
             elif code == "5118" and val_str != "0":
                 estimates["大樂透"] = val_str
-                print(f"   -> [API-上看] 大樂透: {prize_str} 億 ({val_str})")
 
     # 2. 實際累積備援
     if "威力彩" not in estimates or "大樂透" not in estimates:
-        print("   -> 部分資料缺失，啟動 [API-實際累積] 備援模式...")
         jdata = fetch_json_with_retry(session, f"{API_BASE}/Jackpot")
         if jdata:
             jlist = (jdata.get("content") or {}).get("jackpotList") or []
@@ -279,42 +292,86 @@ def fetch_homepage_estimates():
 
                 if code == "5134" and "威力彩" not in estimates and amt != "0":
                     estimates["威力彩"] = amt
-                    print(f"   -> [API-備援] 威力彩: {amt}")
                 elif code == "5118" and "大樂透" not in estimates and amt != "0":
                     estimates["大樂透"] = amt
-                    print(f"   -> [API-備援] 大樂透: {amt}")
 
+    log_checkpoint(MODULE_TAG, "L1_ESTIMATES", "官網頭獎預估讀取完成", json.dumps(estimates, ensure_ascii=False))
     return estimates
 
 
 # ==============================================================================
-# 💾 Google Sheets 讀取與寫入
+# 💾 Google Sheets 批次讀取與差異寫入（省算力核心）
 # ==============================================================================
-def get_latest_periods(sh):
-    """快速讀取各遊戲工作表 A2 儲存格作為目前最新期別。"""
-    latest_db = {}
-    for game_name in GAME_CONFIG.keys():
+def get_latest_sheet_snapshot(sh):
+    """
+    透過單次 values_batch_get 批次讀取 5 個遊戲的 A2:L2（期別與現有頭獎上看），
+    將原本 5~10 次 API 呼叫縮減為 1 次。
+    回傳: (latest_periods_dict, latest_jackpots_dict)
+    """
+    latest_periods = {name: 0 for name in GAME_CONFIG.keys()}
+    latest_jackpots = {name: "" for name in GAME_CONFIG.keys()}
+
+    existing_titles = {ws.title for ws in sh.worksheets()}
+    target_games = [name for name in GAME_CONFIG.keys() if name in existing_titles]
+
+    if target_games:
+        ranges = [f"'{name}'!A2:L2" for name in target_games]
         try:
-            ws = sh.worksheet(game_name)
-            val = ws.acell("A2").value
-            latest_db[game_name] = int(val.strip()) if val and val.strip().isdigit() else 0
-        except Exception:
-            latest_db[game_name] = 0
-    return latest_db
+            resp = sh.values_batch_get(ranges)
+            for name, vrange in zip(target_games, resp.get("valueRanges", [])):
+                vals = vrange.get("values") or []
+                if vals and vals[0]:
+                    row0 = vals[0]
+                    p_str = str(row0[0]).strip()
+                    if p_str.isdigit():
+                        latest_periods[name] = int(p_str)
+                    if len(row0) >= 12:
+                        latest_jackpots[name] = str(row0[11]).strip()
+        except Exception as e:
+            print(f"⚠️ 批次讀取最新期別失敗，改用逐表備援: {e}")
+            for name in target_games:
+                try:
+                    ws = sh.worksheet(name)
+                    row0 = ws.row_values(2)
+                    if row0 and str(row0[0]).strip().isdigit():
+                        latest_periods[name] = int(str(row0[0]).strip())
+                    if len(row0) >= 12:
+                        latest_jackpots[name] = str(row0[11]).strip()
+                except Exception:
+                    pass
+
+    log_checkpoint(
+        MODULE_TAG,
+        "L2_SHEET_READ",
+        "試算表最新期別批次讀取完成",
+        f"periods={latest_periods}, jackpots={ {k: v for k, v in latest_jackpots.items() if v} }",
+    )
+    return latest_periods, latest_jackpots
 
 
-def save_to_gsheet(sh, new_data_map, estimates):
-    """將新開獎資料與頭獎上看合併寫入 Google Sheet。"""
+def save_to_gsheet(sh, new_data_map, estimates, existing_jackpots):
+    """僅更新有新開獎期別或頭獎金額變動的分頁，其餘分頁直接略過以節省時間與 API 配額。"""
     summary_report = []
+    written_tabs = 0
+    skipped_tabs = 0
 
     for game_name in GAME_CONFIG.keys():
         new_df = new_data_map.get(game_name)
+        has_new_rows = new_df is not None and not new_df.empty
+        new_est = estimates.get(game_name)
+        jackpot_changed = bool(new_est and new_est != existing_jackpots.get(game_name, ""))
+
+        if not has_new_rows and not jackpot_changed:
+            skipped_tabs += 1
+            summary_report.append(f"[{game_name}] 無新開獎且頭獎未變動 → 略過寫入")
+            continue
+
         ws = get_or_create_worksheet(sh, game_name, rows=1000, cols=20)
         old_df, prev_row_count = read_worksheet_as_df(ws)
         if not old_df.empty and "期別" in old_df.columns:
             old_df = old_df[old_df["期別"].astype(str).str.strip() != ""].copy()
 
-        if new_df is not None and not new_df.empty:
+        if has_new_rows:
             final_df = pd.concat([new_df, old_df], ignore_index=True)
         else:
             final_df = old_df.copy()
@@ -331,10 +388,9 @@ def save_to_gsheet(sh, new_data_map, estimates):
                 final_df["頭獎上看"] = ""
             final_df["頭獎上看"] = final_df["頭獎上看"].fillna("")
 
-            # 僅將頭獎上看寫入最新一期 (row[0])，符合看板前端 app.js 讀取邏輯
-            if game_name in estimates:
-                final_df.loc[0, "頭獎上看"] = estimates[game_name]
-                summary_report.append(f"[{game_name}] 更新頭獎預估: {estimates[game_name]}")
+            if new_est:
+                final_df.loc[0, "頭獎上看"] = new_est
+                summary_report.append(f"[{game_name}] 更新頭獎預估: {new_est}")
 
         final_cols = [c for c in DESIRED_COLUMN_ORDER if c in final_df.columns]
         final_cols += [c for c in final_df.columns if c not in final_cols]
@@ -343,14 +399,19 @@ def save_to_gsheet(sh, new_data_map, estimates):
         if not final_df.empty:
             values = [final_df.columns.values.tolist()] + final_df.values.tolist()
             update_worksheet_safe(ws, values, prev_row_count=prev_row_count)
+            written_tabs += 1
 
-        if new_df is not None and not new_df.empty:
+        if has_new_rows:
             summary_report.append(f"[{game_name}] 新增 {len(new_df)} 筆 (累計 {len(final_df)} 筆)")
 
-    print("-" * 40)
+    log_checkpoint(
+        MODULE_TAG,
+        "L4_SHEET_WRITE",
+        "試算表同步完成",
+        f"寫入分頁={written_tabs}, 略過未異動分頁={skipped_tabs}",
+    )
     for line in summary_report:
         print(f"   {line}")
-    print("-" * 40)
     print(f"📎 試算表連結: {sh.url}")
 
 
@@ -365,8 +426,8 @@ def run(dry_run=False):
     estimates = fetch_homepage_estimates()
 
     if dry_run or not has_credentials():
-        reason = "指定 --dry-run" if dry_run else "未偵測到 GCP_SA_KEY 或 key.json"
-        print(f"\n🧪 [測試模式] {reason}，僅驗證近 2 個月 API 抓取不寫入 Google Sheets")
+        reason = "指定 --dry-run" if dry_run else "未偵測到憑證"
+        print(f"🧪 [測試模式] {reason}，僅驗證近 2 個月 API 抓取不寫入 Google Sheets")
         test_res = fetch_all_games({}, num_months=2)
         for name in GAME_CONFIG.keys():
             df = test_res.get(name)
@@ -375,14 +436,12 @@ def run(dry_run=False):
                 print(f"   ✅ {name}: 近 2 月共 {len(df)} 期 | 最新 {latest['期別']} ({latest['開獎日期']})")
             else:
                 raise RuntimeError(f"開獎 API 回傳空資料: {name}")
-        print(f"   💰 頭獎預估值: {json.dumps(estimates, ensure_ascii=False)}")
         return
 
     gc = get_gspread_client()
     sh = open_or_create_spreadsheet(gc, SPREADSHEET_NAME)
-    latest_status = get_latest_periods(sh)
-    print(f"📊 目前試算表最新期別: {latest_status}")
+    latest_periods, latest_jackpots = get_latest_sheet_snapshot(sh)
 
-    new_res = fetch_all_games(latest_status)
-    save_to_gsheet(sh, new_res, estimates)
+    new_res = fetch_all_games(latest_periods)
+    save_to_gsheet(sh, new_res, estimates, latest_jackpots)
     print("✅ [開獎號碼] 任務完成！")

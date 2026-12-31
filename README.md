@@ -79,16 +79,24 @@ gcloud.cmd run jobs execute taiwan-lottery-scraper --project=taiwanlotteryupload
 
 ---
 
-## 日後維護與快速排查備忘
+## 日後維護與關鍵讀取節點 (`[NODE]`) 排查表
 
-1. **查看雲端排程執行紀錄**：
-   - 前往 GCP Console → Cloud Run → 工作（Jobs）→ `taiwan-lottery-scraper` → 執行作業，即可查看每日 09:00 執行狀態與完整 log。
-2. **某個模組失敗但其他正常**：
-   - `main.py` 已做模組隔離，單一模組出錯不會影響其餘模組寫入；可先在本機執行 `python main.py --task <模組名> --dry-run` 複現排查。
-3. **API 改版（404 / 欄位名稱變更）**：
-   - 每個模組檔案頂端皆附有【維護備註】，寫明對應的官網頁面與 F12 Network 檢查位置：
-     - 開獎號碼：`https://www.taiwanlottery.com/lotto/lotto_lastest_result`
-     - 刮刮樂：`https://www.taiwanlottery.com/instant/sale`
-     - 投注站：`https://www.taiwanlottery.com/salelocation`
-4. **投注站防呆中止寫入**：
-   - 若出現 `筆數異常驟降` 或 `抓取失敗區塊過多`，代表官網暫時連線不穩，程式已自動保護「前次運彩／前次台彩」不被覆蓋，避免產生大量假「消失」紀錄；稍後手動重跑即可。
+在 GCP Cloud Logging 搜尋 **`[NODE]`**，即可一眼看到程式停在哪個關鍵節點並對症修復：
+
+| 模組 | 節點代號 | 說明 | 停在該節點時的排查方向 |
+| :--- | :--- | :--- | :--- |
+| 開獎號碼 | `L1_ESTIMATES` | 抓取頭獎上看 (`uptoPrize` / `Jackpot`) | 檢查 `gameCode` (5118/5134) 或端點是否改版 |
+| 開獎號碼 | `L2_SHEET_READ` | 單次批次讀取 5 分頁最新期別與頭獎 | 檢查 Google Sheet 權限或分頁名稱是否被改 |
+| 開獎號碼 | `L3_API_FETCH` | 增量抓取 5 遊戲新期別 | 到 `taiwanlottery.com/lotto/lotto_lastest_result` 查 F12 Network |
+| 開獎號碼 | `L4_SHEET_WRITE` | 差異寫入有異動的分頁（無異動略過） | 檢查 Google Sheets API 配額或欄位結構 |
+| 刮刮樂 | `S1_LIST_API` | 抓取 `/Instant/Result` 清單 | 到 `taiwanlottery.com/instant/sale` 查 F12 Network |
+| 刮刮樂 | `S2_SHEET_CACHE` | 讀取試算表既有獎金結構快取 | 檢查「刮刮樂銷售資訊」分頁是否完整 |
+| 刮刮樂 | `S3_NEWS_API` | 僅針對新遊戲抓 `/News/Detail` 解析獎金 | 打開「獎金結構連結」檢查公告 HTML 錨點或表格格式 |
+| 刮刮樂 | `S4_SHEET_WRITE` | 內容有異動才寫入（完全相同略過） | 檢查 Google Sheet 寫入權限 |
+| 投注站 | `M1_SPORTS_FETCH` | 抓取台灣運彩 22 縣市靜態頁 | 檢查 `blob.sportslottery.com.tw/static/map2/iframe/TaipeiCity.html` |
+| 投注站 | `M2_LOTTERY_FETCH` | 抓取台灣彩券 368 行政區 API | 到 `taiwanlottery.com/salelocation` 查 `/Location/AgencyLocation` |
+| 投注站 | `M3_INTEGRITY_CHECK` | 失敗區塊與筆數驟降防呆檢核 | 若觸發防呆表示官網暫時不穩，舊表已被保護，稍後重跑即可 |
+| 投注站 | `M4_DIFF_COMPARE` | 比對沒變／新設／搬家／消失 | 檢查地址或店名標準化規則 `normalize()` |
+| 投注站 | `M5_SHEET_WRITE` | 差異寫入前次基準表 + 每日統計與異動 | 檢查各分頁表頭是否被手動修改 |
+
+> 單獨本機除錯指令：`python main.py --task <lottery|scratch|stores> --dry-run`

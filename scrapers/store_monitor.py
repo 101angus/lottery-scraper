@@ -5,39 +5,30 @@
 【寫入目標】
   - Google Sheet 名稱：全台投注站監控報告_自動抓取
   - 分頁名稱（完全沿用原版 monitor.py 結構）：
-      1. 前次運彩         ：最新一次完整運彩投注站清單（供下次比對基準）
-      2. 前次台彩         ：最新一次完整台彩投注站清單（供下次比對基準）
-      3. 統計             ：每次執行的總計／沒變／新設／搬家／消失／恢復營業統計
+      1. 前次運彩         ：最新一次完整運彩投注站清單（僅在有異動時覆寫，節省算力）
+      2. 前次台彩         ：最新一次完整台彩投注站清單（僅在有異動時覆寫，節省算力）
+      3. 統計             ：每次執行的總計／沒變／新設／搬家／消失／恢復營業統計（每日必記）
       4. 異動明細         ：新設／搬家／消失／恢復營業明細（含 Google 地圖連結公式）
       5. Disappeared_Log  ：歷史消失店家累計紀錄
 
-【資料來源】
-  1. 台灣運彩投注站（22 縣市靜態 HTML 表格）：
-     https://blob.sportslottery.com.tw/static/map2/iframe/{city_code}.html
-     ※ 連江縣目前正常無運彩店家（0 筆屬正常現象）。
-  2. 台灣彩券投注站（368 鄉鎮市區 API）：
-     https://api.taiwanlottery.com/TLCAPIWeB/Location/AgencyLocation?County={縣市}&City={行政區}&Addr=
-     ※ 注意：縣市名必須使用「臺」（如 臺北市、臺中市、臺南市、臺東縣），用「台」會回傳空陣列。
+【關鍵讀取節點（Cloud Logging 搜尋 `[NODE][STORES]` 即可追蹤）】
+  - M1_SPORTS_FETCH   : 抓取台灣運彩 22 縣市靜態頁面
+  - M2_LOTTERY_FETCH  : 抓取台灣彩券 368 鄉鎮市區 API
+  - M3_INTEGRITY_CHECK: 驗證失敗區塊數與筆數驟降防呆（防止網路異常洗出假消失）
+  - M4_DIFF_COMPARE   : 與前次清單比對出 沒變／新設／搬家／消失 筆數
+  - M5_SHEET_WRITE    : 差異寫入前次基準表（無異動則略過）、每日追加統計與異動明細
 
-【本次修復重點】
-  1. 連線穩定性：改用共用 Session、加入 Referer、重試與 TWCA SSL 憑證備援，並將並發數
-     控制在 10 以免被 HiNetCDN 限流；解析運彩改用內建 html.parser 移除 lxml 相依。
-  2. 防呆保護機制（防止假消失洗表）：
-     - 記錄實際抓取失敗的縣市／行政區數量；若失敗過多或總家數較前次驟降超過 50%，
-       立刻中止更新「前次資料庫」與「異動明細」，避免單次網路異常導致數千家店被誤判為「消失」。
-  3. 修正同店名誤判：比對搬家時改用 (標準化店名, 縣市) 雙鍵，避免不同縣市剛好同名
-     （例如「發發發彩券行」）互相干擾「消失」判定。
-  4. 修正 Google Sheets 寫入與擴容：統一透過 common.py 自動 `resize()` 並相容 gspread 5/6。
+【資料來源】
+  1. 台灣運彩：https://blob.sportslottery.com.tw/static/map2/iframe/{city_code}.html
+  2. 台灣彩券：https://api.taiwanlottery.com/TLCAPIWeB/Location/AgencyLocation?County={縣市}&City={行政區}&Addr=
+     ※ 縣市名必須使用「臺」（臺北市、臺中市、臺南市、臺東縣）。
 
 【維護備註 — 若日後失效怎麼查？】
-  1. 單獨本地測試：執行 `python main.py --task stores --dry-run`
-  2. 若運彩抓不到（0 筆）：
-     檢查 https://blob.sportslottery.com.tw/static/map2/iframe/TaipeiCity.html 是否仍可開啟或
-     表格 `<tr><td>` 結構是否改版。
-  3. 若台彩抓不到（0 筆或報 400）：
-     前往 https://www.taiwanlottery.com/salelocation 打開 F12 → Network，
-     檢查 `/Location/AgencyLocation` 的參數（County / City / Addr）與回傳 key
-     `content.locationAgencyLocationList`（strName / strAdd）。
+  1. 在 GCP Cloud Logging 搜尋 `[NODE][STORES]`，看停在哪個節點 (M1~M5)：
+     - 停在 M1：檢查 https://blob.sportslottery.com.tw/static/map2/iframe/TaipeiCity.html
+     - 停在 M2：到 https://www.taiwanlottery.com/salelocation 開 F12 Network 查 `/Location/AgencyLocation`
+     - 停在 M3：代表官網暫時異常觸發防呆保護，未覆蓋舊表，稍後重跑即可
+  2. 本地單獨測試：`python main.py --task stores --dry-run`
 ================================================================================
 """
 
@@ -58,6 +49,7 @@ from scrapers.common import (
     get_or_create_worksheet,
     get_report_time,
     has_credentials,
+    log_checkpoint,
     open_or_create_spreadsheet,
     read_worksheet_as_df,
     update_worksheet_safe,
@@ -67,6 +59,7 @@ from scrapers.common import (
 # ==============================================================================
 # ⚙️ 設定區
 # ==============================================================================
+MODULE_TAG = "STORES"
 SPREADSHEET_NAME = "全台投注站監控報告_自動抓取"
 PREV_SPORTS_SHEET_NAME = "前次運彩"
 PREV_LOTTERY_SHEET_NAME = "前次台彩"
@@ -78,7 +71,6 @@ MAPS_SEARCH_URL = "https://www.google.com/maps/search/"
 SPORTS_BASE_URL = "https://blob.sportslottery.com.tw/static/map2/iframe/"
 LOTTERY_API_URL = "https://api.taiwanlottery.com/TLCAPIWeB/Location/AgencyLocation"
 
-# 安全防護門檻：若單次抓取失敗過多或筆數驟降超過此比例，中止覆寫以防誤判大量「消失」
 MAX_FAILED_SPORTS_CITIES = 2
 MAX_FAILED_LOTTERY_DISTRICTS = 10
 MIN_RATIO_VS_PREV = 0.50
@@ -94,7 +86,6 @@ SPORTS_CITY_MAP = {
     "LienchiangCounty": "連江縣",
 }
 
-# 注意：台彩 API 必須使用「臺」字（臺北市、臺中市、臺南市、臺東縣）
 COUNTY_CITY_MAP = {
     "臺北市": ["中正區", "大同區", "中山區", "松山區", "大安區", "萬華區", "信義區", "士林區", "北投區", "內湖區", "南港區", "文山區"],
     "新北市": ["板橋區", "新莊區", "中和區", "永和區", "土城區", "樹林區", "三峽區", "鶯歌區", "三重區", "蘆洲區", "五股區", "泰山區", "林口區", "八里區", "淡水區", "三芝區", "石門區", "金山區", "萬里區", "汐止區", "瑞芳區", "貢寮區", "雙溪區", "平溪區", "新店區", "深坑區", "石碇區", "坪林區", "烏來區"],
@@ -120,43 +111,45 @@ COUNTY_CITY_MAP = {
     "屏東縣": ["屏東市", "潮州鎮", "東港鎮", "恆春鎮", "萬丹鄉", "長治鄉", "麟洛鄉", "九如鄉", "里港鄉", "鹽埔鄉", "高樹鄉", "萬巒鄉", "內埔鄉", "竹田鄉", "新埤鄉", "枋寮鄉", "新園鄉", "崁頂鄉", "林邊鄉", "南州鄉", "佳冬鄉", "琉球鄉", "車城鄉", "滿州鄉", "枋山鄉", "三地門鄉", "霧臺鄉", "瑪家鄉", "泰武鄉", "來義鄉", "春日鄉", "獅子鄉", "牡丹鄉"],
 }
 
+# 預先依長度排序行政區，避免每次呼叫 extract_district 重複排序
+_SORTED_DISTRICTS = {
+    county: sorted(districts, key=len, reverse=True) for county, districts in COUNTY_CITY_MAP.items()
+}
+_WS_RE = re.compile(r"\s+")
+
 
 # ==============================================================================
-# 🛠️ 文字標準化、行政區解析與異動比對
+# 🛠️ 文字標準化、行政區解析與高效比對
 # ==============================================================================
 def extract_district(county_name, address):
-    """從地址字串中比對出對應行政區。"""
     county_norm = str(county_name).replace("台", "臺")
     addr_norm = str(address).replace("台", "臺")
-    districts = COUNTY_CITY_MAP.get(county_norm, [])
+    districts = _SORTED_DISTRICTS.get(county_norm)
     if not addr_norm or not districts:
         return ""
-    for district in sorted(districts, key=len, reverse=True):
+    for district in districts:
         if district in addr_norm:
             return district
     return ""
 
 
 def normalize(text):
-    if pd.isna(text):
+    if text is None or (isinstance(text, float) and pd.isna(text)):
         return ""
-    text = str(text).strip()
-    text = re.sub(r"\s+", "", text)
-    text = text.replace("台", "臺")
-    text = text.replace("（", "(").replace("）", ")")
-    text = text.replace("Ａ", "A").replace("Ｂ", "B").replace("Ｃ", "C")
-    return text.lower()
+    s = _WS_RE.sub("", str(text).strip())
+    return s.replace("台", "臺").replace("（", "(").replace("）", ")").replace("Ａ", "A").replace("Ｂ", "B").replace("Ｃ", "C").lower()
 
 
 def build_maps_formula(store_name, address, label="地圖"):
-    if not address or str(address).strip() == "" or str(address).startswith("=HYPERLINK"):
+    addr = str(address).strip() if address is not None else ""
+    if not addr or addr.startswith("=HYPERLINK"):
         return ""
-    query = f"{store_name} {address}"
+    query = f"{store_name} {addr}"
     return f'=HYPERLINK("{MAPS_SEARCH_URL}{quote_plus(query)}", "{label}")'
 
 
 def mark_status(df_now, df_prev, key_col="投注站名稱", addr_col="地址"):
-    """比對本次與前次清單，標記：沒變 / 搬家 / 新設 / 消失。"""
+    """高速比對本次與前次清單（使用 zip 取代 iterrows），標記：沒變 / 搬家 / 新設 / 消失。"""
     now = df_now.copy()
     prev = df_prev.copy()
 
@@ -169,34 +162,36 @@ def mark_status(df_now, df_prev, key_col="投注站名稱", addr_col="地址"):
         for col in (key_col, addr_col, "縣市"):
             if col in df.columns:
                 df[col] = df[col].astype(str).str.strip()
-        df["norm_key"] = df[key_col].apply(normalize)
-        df["norm_addr"] = df[addr_col].apply(normalize)
-        df["norm_city"] = df["縣市"].apply(normalize)
-        df["full_key"] = df["norm_key"] + "_" + df["norm_addr"]
 
-    prev_keys = set(prev["full_key"])
-    # 建立 (norm_key, norm_city) -> 原地址 快查表，加速比對且避免跨縣市同名干擾
+    now_nkey = [normalize(v) for v in now[key_col]]
+    now_naddr = [normalize(v) for v in now[addr_col]]
+    now_ncity = [normalize(v) for v in now["縣市"]]
+    now_fkey = [f"{k}_{a}" for k, a in zip(now_nkey, now_naddr)]
+
+    prev_nkey = [normalize(v) for v in prev[key_col]]
+    prev_naddr = [normalize(v) for v in prev[addr_col]]
+    prev_ncity = [normalize(v) for v in prev["縣市"]]
+    prev_fkey = [f"{k}_{a}" for k, a in zip(prev_nkey, prev_naddr)]
+
+    prev_keys = set(prev_fkey)
     prev_name_city_addr = {}
-    for _, prow in prev.iterrows():
-        pair = (prow["norm_key"], prow["norm_city"])
+    for nk, nc, addr in zip(prev_nkey, prev_ncity, prev[addr_col]):
+        pair = (nk, nc)
         if pair not in prev_name_city_addr:
-            prev_name_city_addr[pair] = prow[addr_col]
+            prev_name_city_addr[pair] = addr
 
     status_list = []
     original_addr_list = []
     moved_pairs = set()
 
-    for _, row in now.iterrows():
-        full_key = row["full_key"]
-        pair = (row["norm_key"], row["norm_city"])
-
-        if full_key in prev_keys:
+    for fk, nk, nc in zip(now_fkey, now_nkey, now_ncity):
+        if fk in prev_keys:
             status_list.append("沒變")
             original_addr_list.append("")
-        elif pair in prev_name_city_addr:
+        elif (nk, nc) in prev_name_city_addr:
             status_list.append("搬家")
-            original_addr_list.append(prev_name_city_addr[pair])
-            moved_pairs.add(pair)
+            original_addr_list.append(prev_name_city_addr[(nk, nc)])
+            moved_pairs.add((nk, nc))
         else:
             status_list.append("新設")
             original_addr_list.append("")
@@ -204,65 +199,55 @@ def mark_status(df_now, df_prev, key_col="投注站名稱", addr_col="地址"):
     now["狀態"] = status_list
     now["原地址"] = original_addr_list
 
-    # 處理消失資料（排除已判為同縣市搬家的店家）
-    now_keys = set(now["full_key"])
-    disappeared_keys = prev_keys - now_keys
-    disappeared_rows = prev[prev["full_key"].isin(disappeared_keys)].copy()
-    if not disappeared_rows.empty:
-        disappeared_rows["_pair"] = list(zip(disappeared_rows["norm_key"], disappeared_rows["norm_city"]))
-        disappeared_rows = disappeared_rows[~disappeared_rows["_pair"].isin(moved_pairs)].drop(columns=["_pair"])
+    now_keys = set(now_fkey)
+    disappeared_mask = [
+        (fk not in now_keys) and ((nk, nc) not in moved_pairs)
+        for fk, nk, nc in zip(prev_fkey, prev_nkey, prev_ncity)
+    ]
 
-    disappeared_rows["狀態"] = "消失"
-    disappeared_rows["原地址"] = disappeared_rows[addr_col]
-    disappeared_rows[addr_col] = ""
+    if any(disappeared_mask):
+        disappeared_rows = prev.loc[disappeared_mask].copy()
+        disappeared_rows["狀態"] = "消失"
+        disappeared_rows["原地址"] = disappeared_rows[addr_col]
+        disappeared_rows[addr_col] = ""
+        disappeared_rows = disappeared_rows[[c for c in now.columns if c in disappeared_rows.columns]]
+        return pd.concat([now, disappeared_rows], ignore_index=True)
 
-    disappeared_rows = disappeared_rows[[c for c in now.columns if c in disappeared_rows.columns]]
-    final_df = pd.concat([now, disappeared_rows], ignore_index=True)
-    final_df.drop(columns=["full_key", "norm_key", "norm_addr", "norm_city"], inplace=True, errors="ignore")
-    return final_df
+    return now
 
 
 def generate_changes_report(df, source_name, timestamp):
-    """篩出本次異動明細並加上現址／原址 Google 地圖超連結公式。"""
     changes = df[df["狀態"].isin(["新設", "搬家", "消失", "恢復營業"])].copy()
+    if changes.empty:
+        return pd.DataFrame()
+
     for col in ("投注站名稱", "縣市", "地址", "原地址", "行政區"):
         if col not in changes.columns:
             changes[col] = ""
 
-    if changes.empty:
-        return pd.DataFrame()
-
-    changes["Google 地圖連結 (現址)"] = changes.apply(
-        lambda r: build_maps_formula(r["投注站名稱"], r["地址"], "現址地圖"), axis=1
-    )
-    changes["Google 地圖連結 (原址)"] = changes.apply(
-        lambda r: build_maps_formula(r["投注站名稱"], r["原地址"], "原址地圖"), axis=1
-    )
+    changes["Google 地圖連結 (現址)"] = [
+        build_maps_formula(n, a, "現址地圖") for n, a in zip(changes["投注站名稱"], changes["地址"])
+    ]
+    changes["Google 地圖連結 (原址)"] = [
+        build_maps_formula(n, a, "原址地圖") for n, a in zip(changes["投注站名稱"], changes["原地址"])
+    ]
 
     changes.insert(0, "抓取時間", timestamp)
     changes.insert(1, "來源", source_name)
 
     final_order = [
-        "抓取時間",
-        "來源",
-        "狀態",
-        "投注站名稱",
-        "縣市",
-        "行政區",
-        "地址",
-        "Google 地圖連結 (現址)",
-        "原地址",
-        "Google 地圖連結 (原址)",
+        "抓取時間", "來源", "狀態", "投注站名稱",
+        "縣市", "行政區", "地址", "Google 地圖連結 (現址)",
+        "原地址", "Google 地圖連結 (原址)",
     ]
     return changes[[c for c in final_order if c in changes.columns]]
 
 
 # ==============================================================================
-# 🌐 資料抓取函式 (含失敗追蹤，防止靜默空陣列造成假消失)
+# 🌐 資料抓取函式
 # ==============================================================================
 def fetch_sports_stores():
-    """並行抓取台灣運彩 22 縣市投注站。回傳 (DataFrame, failed_cities_list)。"""
-    print("🌐 抓取台灣運彩投注站 (22 縣市)...")
+    """並行抓取台灣運彩 22 縣市投注站。"""
     session = create_http_session({"Referer": "https://www.sportslottery.com.tw/"})
 
     def _fetch_city(city_code, city_name):
@@ -307,13 +292,17 @@ def fetch_sports_stores():
         df.drop_duplicates(subset=["投注站名稱", "地址"], inplace=True)
         df.reset_index(drop=True, inplace=True)
 
-    print(f"   - 台灣運彩共取得 {len(df)} 家 (失敗縣市: {len(failed_cities)})")
+    log_checkpoint(
+        MODULE_TAG,
+        "M1_SPORTS_FETCH",
+        "台灣運彩投注站抓取完成",
+        f"家數={len(df)}, 失敗縣市={len(failed_cities)}",
+    )
     return df, failed_cities
 
 
 def fetch_lottery_stores():
-    """並行抓取台灣彩券 368 鄉鎮市區投注站。回傳 (DataFrame, failed_districts_list)。"""
-    print("🌐 抓取台灣彩券投注站 (368 鄉鎮市區)...")
+    """並行抓取台灣彩券 368 鄉鎮市區投注站。"""
     session = create_http_session()
 
     def _fetch_district(county, district):
@@ -345,7 +334,7 @@ def fetch_lottery_stores():
     lottery_data = []
     failed_districts = []
 
-    with ThreadPoolExecutor(max_workers=10) as executor:
+    with ThreadPoolExecutor(max_workers=12) as executor:
         futures = [executor.submit(_fetch_district, c, d) for c, d in tasks]
         for fut in as_completed(futures):
             cd, rows, failed = fut.result()
@@ -359,15 +348,19 @@ def fetch_lottery_stores():
         df.drop_duplicates(subset=["投注站名稱", "地址"], inplace=True)
         df.reset_index(drop=True, inplace=True)
 
-    print(f"   - 台灣彩券共取得 {len(df)} 家 (失敗行政區: {len(failed_districts)})")
+    log_checkpoint(
+        MODULE_TAG,
+        "M2_LOTTERY_FETCH",
+        "台灣彩券投注站抓取完成",
+        f"家數={len(df)}, 失敗行政區={len(failed_districts)}",
+    )
     return df, failed_districts
 
 
 # ==============================================================================
-# 💾 Google Sheets 安全寫入函式
+# 💾 Google Sheets 安全差異寫入
 # ==============================================================================
 def _validate_fetch_integrity(source_label, df_now, prev_df, failed_items, max_failed):
-    """安全防呆：抓取異常或筆數驟降時拋出例外，避免誤將數千店家標記為「消失」。"""
     if len(failed_items) > max_failed:
         raise RuntimeError(
             f"[{source_label}] 抓取失敗區塊過多 ({len(failed_items)} 個)，中止寫入以防止假消失：{failed_items[:5]}"
@@ -455,7 +448,6 @@ def _update_disappeared_log(sh, report_changes, timestamp):
         ws_update_compat(ws_log, [cols], range_name="A1")
 
     ws_log.append_rows(disappeared.values.tolist(), value_input_option="USER_ENTERED")
-    print(f"   ✅ 已追加 {len(disappeared)} 筆消失紀錄至「{DISAPPEARED_LOG_SHEET_NAME}」")
     return len(disappeared)
 
 
@@ -471,22 +463,16 @@ def run(dry_run=False):
     t0 = time.time()
     df_sports, failed_sports = fetch_sports_stores()
     df_lottery, failed_lottery = fetch_lottery_stores()
-    elapsed = time.time() - t0
-    print(f"⏱️ 抓取耗時 {elapsed:.2f} 秒 | 運彩: {len(df_sports)} 家 | 台彩: {len(df_lottery)} 家")
 
     if dry_run or not has_credentials():
         _validate_fetch_integrity("台灣運彩", df_sports, None, failed_sports, MAX_FAILED_SPORTS_CITIES)
         _validate_fetch_integrity("台灣彩券", df_lottery, None, failed_lottery, MAX_FAILED_LOTTERY_DISTRICTS)
-        reason = "指定 --dry-run" if dry_run else "未偵測到 GCP_SA_KEY 或 key.json"
-        print(f"\n🧪 [測試模式] {reason}，不寫入 Google Sheets")
-        print(f"   ✅ 台灣運彩範例：{df_sports.iloc[0].to_dict()}")
-        print(f"   ✅ 台灣彩券範例：{df_lottery.iloc[0].to_dict()}")
+        log_checkpoint(MODULE_TAG, "M3_INTEGRITY_CHECK", "資料完整性檢核通過 (dry_run)", f"耗時={time.time() - t0:.2f}s")
         return
 
     gc = get_gspread_client()
     sh = open_or_create_spreadsheet(gc, SPREADSHEET_NAME)
 
-    # 讀取前次清單供比對與防呆檢核
     prev_sports, prev_lottery = None, None
     try:
         ps_df, _ = read_worksheet_as_df(sh.worksheet(PREV_SPORTS_SHEET_NAME))
@@ -502,16 +488,22 @@ def run(dry_run=False):
     except Exception:
         pass
 
-    # 防呆檢核：確保兩邊資料皆完整再覆寫試算表
     _validate_fetch_integrity("台灣運彩", df_sports, prev_sports, failed_sports, MAX_FAILED_SPORTS_CITIES)
     _validate_fetch_integrity("台灣彩券", df_lottery, prev_lottery, failed_lottery, MAX_FAILED_LOTTERY_DISTRICTS)
+    log_checkpoint(
+        MODULE_TAG,
+        "M3_INTEGRITY_CHECK",
+        "資料完整性檢核通過",
+        f"運彩 {len(df_sports)} (前次 {len(prev_sports) if prev_sports is not None else 0}) | "
+        f"台彩 {len(df_lottery)} (前次 {len(prev_lottery) if prev_lottery is not None else 0})",
+    )
 
-    df_sports["Google 地圖連結"] = df_sports.apply(
-        lambda r: build_maps_formula(r["投注站名稱"], r["地址"], "地圖"), axis=1
-    )
-    df_lottery["Google 地圖連結"] = df_lottery.apply(
-        lambda r: build_maps_formula(r["投注站名稱"], r["地址"], "地圖"), axis=1
-    )
+    df_sports["Google 地圖連結"] = [
+        build_maps_formula(n, a, "地圖") for n, a in zip(df_sports["投注站名稱"], df_sports["地址"])
+    ]
+    df_lottery["Google 地圖連結"] = [
+        build_maps_formula(n, a, "地圖") for n, a in zip(df_lottery["投注站名稱"], df_lottery["地址"])
+    ]
 
     required_cols = ["投注站名稱", "縣市", "地址", "原地址", "行政區", "Google 地圖連結"]
     if prev_sports is not None:
@@ -530,18 +522,31 @@ def run(dry_run=False):
     else:
         df_lottery["狀態"], df_lottery["原地址"] = "新設", ""
 
-    print("💾 正在寫入 Google Sheets...")
-    _update_prev_sheet(sh, PREV_SPORTS_SHEET_NAME, df_sports)
-    _update_prev_sheet(sh, PREV_LOTTERY_SHEET_NAME, df_lottery)
-    print("   ✅ 已更新前次比對資料庫")
-
-    _update_stats_sheet(sh, df_sports, df_lottery, report_time)
-    print("   ✅ 已更新統計數據")
-
     changes_s = generate_changes_report(df_sports, "台灣運彩", report_time)
     changes_l = generate_changes_report(df_lottery, "台灣彩券", report_time)
-    report_changes = pd.concat([changes_s, changes_l], ignore_index=True).fillna("").astype(str)
+    sports_changed = not changes_s.empty or prev_sports is None
+    lottery_changed = not changes_l.empty or prev_lottery is None
 
+    log_checkpoint(
+        MODULE_TAG,
+        "M4_DIFF_COMPARE",
+        "異動比對完成",
+        f"運彩異動={len(changes_s)} 筆, 台彩異動={len(changes_l)} 筆",
+    )
+
+    # 僅當該來源有實際異動（或首次建表）時才重寫數千列的「前次」基準表，大幅節省算力與 API 時間
+    updated_prev = []
+    if sports_changed:
+        _update_prev_sheet(sh, PREV_SPORTS_SHEET_NAME, df_sports)
+        updated_prev.append(PREV_SPORTS_SHEET_NAME)
+    if lottery_changed:
+        _update_prev_sheet(sh, PREV_LOTTERY_SHEET_NAME, df_lottery)
+        updated_prev.append(PREV_LOTTERY_SHEET_NAME)
+
+    _update_stats_sheet(sh, df_sports, df_lottery, report_time)
+
+    report_changes = pd.concat([changes_s, changes_l], ignore_index=True).fillna("").astype(str)
+    disappeared_logged = 0
     if not report_changes.empty:
         ws_ch = get_or_create_worksheet(
             sh, CHANGES_SHEET_NAME, rows=max(len(report_changes) + 100, 1000), cols=len(report_changes.columns)
@@ -550,10 +555,13 @@ def run(dry_run=False):
             ws_update_compat(ws_ch, [report_changes.columns.values.tolist()], range_name="A1")
         ensure_grid_size(ws_ch, ws_ch.row_count + len(report_changes), len(report_changes.columns))
         ws_ch.insert_rows(report_changes.values.tolist(), row=2, value_input_option="USER_ENTERED")
-        _update_disappeared_log(sh, report_changes, report_time)
-        print(f"   ✅ 已寫入 {len(report_changes)} 筆異動明細")
-    else:
-        print("   ℹ️ 本次無異動資料")
+        disappeared_logged = _update_disappeared_log(sh, report_changes, report_time)
 
+    log_checkpoint(
+        MODULE_TAG,
+        "M5_SHEET_WRITE",
+        "試算表寫入完成",
+        f"更新前次表={updated_prev or '無異動略過'}, 異動明細={len(report_changes)} 筆, 消失Log={disappeared_logged} 筆",
+    )
     print(f"📎 試算表連結: {sh.url}")
     print("✅ [全台投注站監控] 任務完成！")
