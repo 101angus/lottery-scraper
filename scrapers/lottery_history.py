@@ -163,17 +163,22 @@ def _fetch_game_incremental(session, game_name, config, latest_period, months):
     """
     由最新月份往回抓取單一遊戲。
     若 latest_period > 0，當連續兩個月（含 1 個月緩衝）都無新期別時提前停止。
+    回傳: (game_name, new_items, success_count, failed_count)
     """
     new_items = []
     reached_existing = False
+    success_count = 0
+    failed_count = 0
 
     for month in months:
         url = f"{API_BASE}/{config['endpoint']}"
         params = {"month": month, "pageNum": 1, "pageSize": 60}
         data = fetch_json_with_retry(session, url, params=params)
         if not data:
+            failed_count += 1
             continue
 
+        success_count += 1
         content = (data.get("content") or {}).get(config["key"]) or []
         if not content:
             continue
@@ -191,14 +196,16 @@ def _fetch_game_incremental(session, game_name, config, latest_period, months):
                 break
             reached_existing = True
 
-    return game_name, new_items
+    return game_name, new_items, success_count, failed_count
 
 
 def fetch_all_games(existing_db, num_months=MONTHS_TO_FETCH):
-    """並行抓取 5 種遊戲的新開獎資料，回傳 {game_name: DataFrame}。"""
+    """並行抓取 5 種遊戲的新開獎資料，回傳 {game_name: DataFrame}。若 API 全部失敗則拋出例外。"""
     months = get_month_list(num_months)
     session = create_http_session()
     final_results = {}
+    total_success = 0
+    total_failed = 0
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         futures = [
@@ -214,13 +221,20 @@ def fetch_all_games(existing_db, num_months=MONTHS_TO_FETCH):
         ]
 
         for fut in as_completed(futures):
-            game_name, rows = fut.result()
+            game_name, rows, ok_cnt, fail_cnt = fut.result()
+            total_success += ok_cnt
+            total_failed += fail_cnt
             if rows:
                 df = pd.DataFrame(rows)
                 df["_period_num"] = pd.to_numeric(df["期別"], errors="coerce")
                 df = df.sort_values("_period_num", ascending=False).drop_duplicates(subset=["期別"], keep="first")
                 df = df.drop(columns=["_period_num"]).reset_index(drop=True)
                 final_results[game_name] = df
+
+    if total_success == 0 and total_failed > 0:
+        raise RuntimeError(
+            f"開獎號碼 API 全部請求失敗 ({total_failed} 次，可能遭目標伺服器回傳 403 拒絕海外/機房 IP)"
+        )
 
     return final_results
 

@@ -15,8 +15,6 @@
 name: 台灣彩券整合爬蟲自動排程
 
 on:
-  push:
-    branches: [ main ]
   schedule:
     # 每天 UTC 01:00 = 台灣時間 09:00 執行全部三個爬蟲
     - cron: '0 1 * * *'
