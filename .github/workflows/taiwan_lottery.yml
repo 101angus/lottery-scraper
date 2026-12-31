@@ -1,0 +1,72 @@
+# ==============================================================================
+# 台灣彩券整合爬蟲 — GitHub Actions 自動排程設定
+# ==============================================================================
+# 【使用前確認】
+#   1. 到 GitHub Repo → Settings → Secrets and variables → Actions
+#      新增 Repository Secret：名稱 `GCP_SA_KEY`，內容貼上服務帳戶 JSON 全文。
+#   2. 確認三份目標 Google Sheet 都已「共用（編輯者權限）」給服務帳戶的 client_email：
+#      - 台灣彩券歷史數據_爬蟲結果
+#      - 刮刮樂銷售資訊_自動抓取
+#      - 全台投注站監控報告_自動抓取
+#   3. 【重要提醒】GitHub 規定若 Repo 連續 60 天沒有任何 commit，會自動停用 cron 排程；
+#      若發現排程沒跑，請到 Actions 頁籤點「Enable workflow」重新啟用即可。
+# ==============================================================================
+
+name: 台灣彩券整合爬蟲自動排程
+
+on:
+  push:
+    branches: [ main ]
+  schedule:
+    # 每天 UTC 01:00 = 台灣時間 09:00 執行全部三個爬蟲
+    - cron: '0 1 * * *'
+
+  workflow_dispatch:
+    inputs:
+      task:
+        description: '選擇要執行的爬蟲模組'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - lottery
+          - scratch
+          - stores
+      dry_run:
+        description: '僅測試 API 抓取，不寫入 Google Sheets'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  run-scrapers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: 取出程式碼
+        uses: actions/checkout@v4
+
+      - name: 設定 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 安裝相依套件（純 HTTP API，免安裝 Playwright / Chromium）
+        run: pip install -r requirements.txt
+
+      - name: 執行台灣彩券整合爬蟲
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: "1"
+        run: |
+          TASK="${{ github.event.inputs.task || 'all' }}"
+          DRY_FLAG=""
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            DRY_FLAG="--dry-run"
+          fi
+          echo "Running: python main.py --task $TASK $DRY_FLAG"
+          python main.py --task "$TASK" $DRY_FLAG

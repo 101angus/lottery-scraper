@@ -1,0 +1,14 @@
+# 機密金鑰絕不上傳 GitHub
+key.json
+*.json.bak
+.env
+
+# Python 暫存
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# 原始備份（若不希望推上 GitHub 可保留忽略，或自行移除此行）
+原始備份/
